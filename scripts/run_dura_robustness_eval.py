@@ -35,6 +35,13 @@ def parse_args():
         ),
     )
     p.add_argument("--max-noise-images", type=int, default=4, help="Maximum noisy images for nested perturbation.")
+    p.add_argument(
+        "--donor-label-strategy",
+        type=str,
+        default="opposite_label",
+        choices=["opposite_label", "random"],
+        help="Distractor donor strategy for image perturbation. The paper uses opposite_label.",
+    )
     return p.parse_args()
 
 
@@ -113,25 +120,28 @@ def _move_batch(batch: Dict[str, object], device: torch.device, non_blocking: bo
     return out
 
 
-def _collect_image_pool(loader, device: torch.device, non_blocking: bool) -> Tuple[torch.Tensor, List[int]]:
+def _collect_image_pool(loader, device: torch.device, non_blocking: bool) -> Tuple[torch.Tensor, List[int], List[int]]:
     feats: List[torch.Tensor] = []
     sample_indices: List[int] = []
+    labels: List[int] = []
     offset = 0
     with torch.no_grad():
         for batch in loader:
             batch = _move_batch(batch, device=device, non_blocking=non_blocking)
             image_features = batch["image_features"].detach().cpu()
             image_mask = batch["image_mask"].detach().cpu()
+            batch_labels = batch["label"].detach().cpu()
             bsz, max_images = int(image_mask.size(0)), int(image_mask.size(1))
             for local_i in range(bsz):
                 for slot_i in range(max_images):
                     if float(image_mask[local_i, slot_i].item()) > 0.5:
                         feats.append(image_features[local_i, slot_i].clone())
                         sample_indices.append(offset + local_i)
+                        labels.append(int(batch_labels[local_i].item()))
             offset += bsz
     if not feats:
         raise RuntimeError("No valid image features found in the test split; image-noise evaluation cannot run.")
-    return torch.stack(feats, dim=0).contiguous(), sample_indices
+    return torch.stack(feats, dim=0).contiguous(), sample_indices, labels
 
 
 def _apply_missing(
@@ -181,6 +191,8 @@ def _apply_noise_injection(
     rng: random.Random,
     image_pool: torch.Tensor,
     pool_sample_indices: List[int],
+    pool_labels: List[int],
+    donor_label_strategy: str,
     nested_max_noise: int = 0,
 ) -> Dict[str, int]:
     bsz = int(batch["label"].size(0))
@@ -193,9 +205,11 @@ def _apply_noise_injection(
     n_pool = int(image_pool.size(0))
     n_injected = 0
     n_replaced = 0
+    n_opposite_label = 0
 
     for local_i in range(bsz):
         global_i = offset + local_i
+        sample_label = int(batch["label"][local_i].item())
         empty_slots = [idx for idx in range(max_images) if float(image_mask[local_i, idx].item()) <= 0.5]
         valid_slots = [idx for idx in range(max_images) if float(image_mask[local_i, idx].item()) > 0.5]
         candidate_slots = empty_slots + list(reversed(valid_slots))
@@ -209,8 +223,11 @@ def _apply_noise_injection(
                 break
             slot = candidate_slots[noise_i]
             donor = rng.randrange(n_pool)
-            for _ in range(16):
-                if pool_sample_indices[donor] != global_i:
+            for _ in range(64):
+                donor_ok = pool_sample_indices[donor] != global_i
+                if donor_label_strategy == "opposite_label":
+                    donor_ok = donor_ok and int(pool_labels[donor]) != sample_label
+                if donor_ok:
                     break
                 donor = rng.randrange(n_pool)
             if noise_i >= int(n_noise):
@@ -220,13 +237,19 @@ def _apply_noise_injection(
             used_slots.add(slot)
             if float(image_mask[local_i, slot].item()) > 0.5:
                 n_replaced += 1
+            if int(pool_labels[donor]) != sample_label:
+                n_opposite_label += 1
             image_features[local_i, slot] = image_pool[donor].to(image_features.device)
             image_mask[local_i, slot] = 1.0
             n_injected += 1
 
     batch["image_features"] = image_features
     batch["image_mask"] = image_mask
-    return {"n_injected": int(n_injected), "n_replaced_existing": int(n_replaced)}
+    return {
+        "n_injected": int(n_injected),
+        "n_replaced_existing": int(n_replaced),
+        "n_opposite_label_donors": int(n_opposite_label),
+    }
 
 
 def _evaluate_condition(
@@ -240,6 +263,8 @@ def _evaluate_condition(
     seed: int = 0,
     image_pool: torch.Tensor | None = None,
     pool_sample_indices: List[int] | None = None,
+    pool_labels: List[int] | None = None,
+    donor_label_strategy: str = "opposite_label",
     nested_max_noise: int = 0,
 ) -> Tuple[Dict[str, object], Dict[str, object]]:
     model.eval()
@@ -251,6 +276,7 @@ def _evaluate_condition(
         "n_drop_image": 0,
         "n_injected": 0,
         "n_replaced_existing": 0,
+        "n_opposite_label_donors": 0,
     }
     torch_rng = torch.Generator(device="cpu")
     torch_rng.manual_seed(int(seed))
@@ -271,8 +297,8 @@ def _evaluate_condition(
             total_stat["n_drop_image"] += miss_stat["n_drop_image"]
 
             if int(noise_count) > 0:
-                if image_pool is None or pool_sample_indices is None:
-                    raise RuntimeError("image_pool and pool_sample_indices are required for noise injection.")
+                if image_pool is None or pool_sample_indices is None or pool_labels is None:
+                    raise RuntimeError("image_pool, pool_sample_indices, and pool_labels are required for noise injection.")
                 noise_stat = _apply_noise_injection(
                     batch=batch,
                     offset=offset,
@@ -280,10 +306,13 @@ def _evaluate_condition(
                     rng=py_rng,
                     image_pool=image_pool,
                     pool_sample_indices=pool_sample_indices,
+                    pool_labels=pool_labels,
+                    donor_label_strategy=str(donor_label_strategy),
                     nested_max_noise=int(nested_max_noise),
                 )
                 total_stat["n_injected"] += noise_stat["n_injected"]
                 total_stat["n_replaced_existing"] += noise_stat["n_replaced_existing"]
+                total_stat["n_opposite_label_donors"] += noise_stat["n_opposite_label_donors"]
 
             out = model(batch)
             logits = out["logits"]
@@ -298,7 +327,9 @@ def _evaluate_condition(
         "drop_text_ratio": float(total_stat["n_drop_text"] / max(1, total_stat["n_total"])),
         "drop_image_ratio": float(total_stat["n_drop_image"] / max(1, total_stat["n_total"])),
         "inject_ratio_per_sample": float(total_stat["n_injected"] / max(1, total_stat["n_total"])),
+        "opposite_label_donor_ratio": float(total_stat["n_opposite_label_donors"] / max(1, total_stat["n_injected"])),
         "nested_max_noise": int(nested_max_noise),
+        "donor_label_strategy": str(donor_label_strategy),
     }
     return metrics, stat
 
@@ -358,6 +389,7 @@ def main():
                 "device": str(device),
                 "nested_noise": bool(args.nested_noise),
                 "max_noise_images": int(args.max_noise_images),
+                "donor_label_strategy": str(args.donor_label_strategy),
             },
         },
     )
@@ -367,7 +399,12 @@ def main():
     logger.info("Model name: %s", model_name)
     logger.info("Output dir: %s", out_dir)
     logger.info("Device: %s", device)
-    logger.info("Nested noise: %s | max_noise_images=%s", bool(args.nested_noise), int(args.max_noise_images))
+    logger.info(
+        "Nested noise: %s | max_noise_images=%s | donor_label_strategy=%s",
+        bool(args.nested_noise),
+        int(args.max_noise_images),
+        str(args.donor_label_strategy),
+    )
 
     backbone = CLIPBackbone(cfg=cfg.clip, target_dim=cfg.model.proj_dim, logger=logger)
     data_bundle = create_data_bundle(cfg=cfg, run_dir=out_dir, logger=logger, feature_cache=None, build_loaders=False)
@@ -402,7 +439,7 @@ def main():
     checkpoint_epoch = int(checkpoint.get("epoch", 0))
     logger.info("Threshold: %.6f | checkpoint_epoch=%s", threshold, checkpoint_epoch)
 
-    image_pool, pool_sample_indices = _collect_image_pool(
+    image_pool, pool_sample_indices, pool_labels = _collect_image_pool(
         loader=test_loader,
         device=device,
         non_blocking=bool(cfg.data.non_blocking_transfer),
@@ -451,6 +488,8 @@ def main():
             seed=noise_base_seed if bool(args.nested_noise) else int(args.seed) + 1009 + idx * 103,
             image_pool=image_pool,
             pool_sample_indices=pool_sample_indices,
+            pool_labels=pool_labels,
+            donor_label_strategy=str(args.donor_label_strategy),
             nested_max_noise=nested_max_noise,
         )
         row = _metric_row(model_name, "image_noise", display, threshold, metrics, stat)
@@ -469,6 +508,7 @@ def main():
         "seed": int(args.seed),
         "nested_noise": bool(args.nested_noise),
         "max_noise_images": int(args.max_noise_images),
+        "donor_label_strategy": str(args.donor_label_strategy),
         "rows": rows,
         "detail_files": {
             "csv": str(out_dir / "robustness_rows.csv"),

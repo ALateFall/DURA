@@ -4,7 +4,8 @@
 
 DURA is a multimodal fake news detection framework designed for domain-aware
 multi-domain learning under domain discrepancy and modality irregularity. It
-separates shared forensic priors from domain-sensitive residual semantics, then
+encourages separation between shared forensic priors with reduced domain
+specificity and domain-sensitive residual semantics, then
 uses reliability-aware visual aggregation and gated multimodal fusion to reduce
 the influence of weak, missing, or noisy visual evidence.
 
@@ -18,7 +19,8 @@ Multimodal fake news on social media often contains heterogeneous domain styles,
 imbalanced domain distributions, noisy multi-image evidence, and incomplete
 modalities. DURA addresses these issues with a dual-stream LoRA architecture:
 
-- A frozen shared stream preserves domain-invariant forensic priors.
+- A frozen shared stream models shared forensic priors with reduced domain
+  specificity.
 - A trainable private stream captures domain-sensitive residual semantics.
 - A semantic orthogonality constraint reduces redundant overlap between the two
   streams.
@@ -48,6 +50,10 @@ dura/
 
 scripts/
   run_dura.py                Command-line entry for training and evaluation
+  run_dura_robustness_eval.py
+                              Missing-modality and visual-conflict diagnostics
+  summarize_dura_robustness.py
+                              Summarize robustness runs into mean/std tables
 
 assets/
   figure2.pdf                Framework diagram in PDF format
@@ -60,8 +66,8 @@ LICENSE                      Apache-2.0 license
 ## Method Highlights
 
 **Dual-stream feature disentanglement.** DURA uses separate shared and private
-LoRA streams to model invariant fake-news detection logic and domain-sensitive
-residual cues.
+LoRA streams to model shared fake-news detection cues with reduced domain
+specificity and domain-sensitive residual cues.
 
 **DARE-based shared stream construction.** Domain-specific LoRA adapters are
 merged into a shared plugin through DARE-style sparsification and rescaling,
@@ -77,6 +83,10 @@ aggregation weights than weakly relevant or noisy instances.
 
 **Gated multimodal fusion.** DURA uses domain reintegration gates and a modal
 gate to recalibrate fused text-image representations before classification.
+
+The reliability factors in this implementation should be interpreted as
+task-related evidence-quality weights rather than calibrated confidence values
+for autonomous moderation decisions.
 
 ## Installation
 
@@ -100,6 +110,11 @@ For the Weibo and Weibo21 datasets, please request access from the original
 dataset authors. For GossipCop, please obtain the benchmark data from the
 official FakeNewsNet release. After obtaining the benchmark data, prepare a
 local YAML configuration file that points to your dataset location.
+
+This repository intentionally does not release datasets, local YAML
+configuration files, cached features, checkpoints, run outputs, or train/val/test
+split maps. These files are environment- and permission-dependent and should be
+kept outside version control.
 
 ## Training and Evaluation
 
@@ -133,6 +148,20 @@ python scripts/run_dura.py --config path/to/dura_config.yaml \
   --override experiment.ablation=w/o_adaptive
 ```
 
+Robustness diagnostics can be evaluated from an existing DURA run directory:
+
+```bash
+python scripts/run_dura_robustness_eval.py \
+  --source-run-dir outputs/example_run \
+  --nested-noise \
+  --donor-label-strategy opposite_label
+```
+
+The opposite-label donor strategy corresponds to the visual-conflict replacement
+stress test described in the paper. Missing-text robustness is implemented as
+evaluation-time zeroing of cached text features; it is not a separate learned
+text-mask module.
+
 ## Outputs
 
 Each run writes its artifacts under the configured `paths.output_root`,
@@ -152,6 +181,9 @@ including:
     predictions_val.json
     predictions_test.json
 ```
+
+Do not commit run outputs, split maps, local configuration files, cached
+features, or checkpoints.
 
 ## Benchmarks
 

@@ -18,6 +18,14 @@ data/
 datasets/
 cache/
 caches/
+splits/
+split_map*.json
+*split*.json
+
+# Local experiment configuration files are intentionally not released
+configs/
+*.yaml
+*.yml
 
 # Runtime outputs
 outputs/
